@@ -29,8 +29,26 @@ from src.editorial.models.review import Review
 from src.editorial.models.submission import Submission
 from src.editorial.models.suggestion_ad import SuggestionAdCounter, SuggestionAdExclusion, SuggestionAdSettings
 from src.editorial.models.tag import ChannelPasteTagRule, GlobalPasteTagRule, PasteTagAssignment, TagDefinition, TagKeyword
+from src.editorial.models.teacher_review import (
+    Teacher,
+    TeacherReview,
+    TeacherReviewRequest,
+    TeacherReviewEvent,
+    TeacherReviewQuota,
+    TeacherReviewComplaint,
+    TeacherReviewDialog,
+    TeacherReviewNotification,
+)
 
 __all__ = [
+    "Teacher",
+    "TeacherReview",
+    "TeacherReviewRequest",
+    "TeacherReviewEvent",
+    "TeacherReviewQuota",
+    "TeacherReviewComplaint",
+    "TeacherReviewDialog",
+    "TeacherReviewNotification",
     "Channel",
     "ChannelAdBlackout",
     "AdLinkExclusion",

@@ -96,6 +96,7 @@ class MasterBot:
     def __init__(self, api_token_bot: str):
         self.delayed_task = None
         self.subscriber_snapshot_task = None
+        self.teacher_reviews_task = None
         self.main_polling_task = None
         self.confession_publisher_runtime: ConfessionPublisherRuntime | None = None
         self.bot_info = None
@@ -4969,6 +4970,38 @@ class MasterBot:
                     )
                     await self.main_bot.answer_callback_query(call.id)
 
+    async def _teacher_reviews_tick(self) -> None:
+        semaphore = asyncio.Semaphore(4)
+
+        async def tick_one(bot):
+            method = getattr(bot, "teacher_reviews_tick", None)
+            if method is None:
+                return
+            async with semaphore:
+                try:
+                    await asyncio.wait_for(method(), timeout=60)
+                except Exception as exc:
+                    logger.warning("Teacher-review scheduled check failed ({})", type(exc).__name__)
+
+        await asyncio.gather(*(tick_one(bot) for bot in list(self.bots_work)))
+
+    async def _teacher_reviews_scheduler(self) -> None:
+        while True:
+            await self._teacher_reviews_tick()
+            await asyncio.sleep(30)
+
+    def _start_teacher_reviews_scheduler(self) -> None:
+        task = getattr(self, "teacher_reviews_task", None)
+        if task is None or task.done():
+            self.teacher_reviews_task = asyncio.create_task(self._teacher_reviews_scheduler())
+
+    async def _stop_teacher_reviews_scheduler(self) -> None:
+        task = getattr(self, "teacher_reviews_task", None)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self.teacher_reviews_task = None
+
     @logger.catch
     async def run_bot(self) -> None:
         logger.info("run_bot")
@@ -5028,6 +5061,9 @@ class MasterBot:
             self.delayed_task = asyncio.create_task(self.__delayed_posts_checker())
             if self.subscriber_snapshot_task is None or self.subscriber_snapshot_task.done():
                 self.subscriber_snapshot_task = asyncio.create_task(self.__subscriber_snapshot_scheduler())
+            self._start_teacher_reviews_scheduler()
             await self.main_polling_task
         except Exception as ex:
             logger.error("bot: @{}, mistake: {}", self.bot_info.username if self.bot_info else "unknown", ex)
+        finally:
+            await self._stop_teacher_reviews_scheduler()

@@ -6,6 +6,8 @@ from loguru import logger
 from sqlalchemy.exc import IntegrityError
 from telebot.async_telebot import AsyncTeleBot
 from telebot.asyncio_helper import ApiTelegramException
+from telebot.asyncio_handler_backends import ContinueHandling
+from telebot import util as telebot_util
 from telebot.types import (Message, InlineKeyboardMarkup,
                            InlineKeyboardButton, CallbackQuery,
                            ChatMemberUpdated, BotCommand, BotCommandScopeAllGroupChats)
@@ -40,6 +42,12 @@ from src.legacy_media_groups import (
 from src.utils import Utils, filter_chats
 from config import settings
 from src.markups import MarkupButton
+from src.teacher_review_ui import TeacherReviewUI
+from src.editorial.services.teacher_review_dialogs import TeacherReviewDialogs
+from src.editorial.services.teacher_review_service import TeacherReviewService
+from src.editorial.services.teacher_review_moderation import TeacherReviewModeratorActions
+from src.editorial.services.teacher_review_notifications import TeacherReviewNotifications
+from src.teacher_review_moderator_ui import TeacherReviewModeratorUI
 
 
 class SubBot:
@@ -69,6 +77,7 @@ class SubBot:
         self.main_bot_username = main_bot_username
 
         self.commands = [
+            BotCommand("teacher_reviews", "модерация отзывов на преподавателей"),
             BotCommand("ban_lst", "список забаненых пользователей"),
             BotCommand("unban", "разблокировка пользователя после команды нужно указать id"),
             BotCommand("update_hello", "изменение приветственного сообщения,"
@@ -95,6 +104,10 @@ class SubBot:
         self.channel_username = channel_username
         self.channel_signature_ref = channel_username
         self.sup_bot = AsyncTeleBot(self.token)
+        self.teacher_review_ui = None
+        self.teacher_review_moderator_ui = None
+        self.teacher_review_notifications = None
+        self._teacher_reviews_stopped = False
         self.users_data = set()
 
         self.advertising_data = set()
@@ -214,6 +227,27 @@ class SubBot:
 
     @logger.catch
     async def __setup_handlers(self) -> None:
+        if hasattr(self, "teacher_review_ui") and self.teacher_review_ui is None:
+            self.teacher_review_ui = TeacherReviewUI(
+                bot=self.sup_bot, bot_id=self.bot_info.id, tg_channel_id=self.channel_id,
+                service=TeacherReviewService(session_factory), dialogs=TeacherReviewDialogs(session_factory),
+                write_guard=self._teacher_review_write_allowed, hello_text=self.hello_msg,
+            )
+        reviews = getattr(self, "teacher_review_ui", None)
+        if reviews is not None:
+            if getattr(self, "teacher_review_notifications", None) is None:
+                self.teacher_review_notifications = TeacherReviewNotifications(reviews.service)
+            if getattr(self, "teacher_review_moderator_ui", None) is None:
+                self.teacher_review_moderator_ui = TeacherReviewModeratorUI(
+                    bot=self.sup_bot, service=reviews.service, dialogs=reviews.dialogs,
+                    tg_channel_id=self.channel_id,
+                    actions=TeacherReviewModeratorActions(reviews.service, bot_id=self.bot_info.id),
+                    authorize=self._teacher_review_moderator_allowed,
+                    on_queue_change=self._refresh_teacher_review_notification,
+                )
+            reviews.on_queue_change = self._refresh_teacher_review_notification
+        review_moderation = getattr(self, "teacher_review_moderator_ui", None)
+
         @logger.catch
         async def __check_exist_user(message: Message) -> None:
             try:
@@ -239,6 +273,10 @@ class SubBot:
             if message.chat.id < 0:
                 return
             await __check_exist_user(message)
+            if reviews is not None and is_command:
+                reviews.hello_text = self.hello_msg
+                await reviews.start(message)
+                return
             message_text = self.hello_msg
             if not is_command:
                 message_text = f"Чтобы продолжить, подпишитесь на канал: {self.channel_username}"
@@ -256,6 +294,41 @@ class SubBot:
                     return
 
             await self.sup_bot.send_message(message.chat.id, message_text, reply_markup=markup)
+
+        @self.sup_bot.message_handler(commands=["teacher_reviews"])
+        async def teacher_review_moderation_command(message: Message) -> None:
+            target = (message.text or "").split()[0].partition("@")[2]
+            if target and target.casefold() != self.bot_info.username.casefold():
+                return
+            if review_moderation is not None:
+                await review_moderation.handle_command(message)
+
+        @self.sup_bot.callback_query_handler(func=lambda call: (call.data or "").startswith("trm:"))
+        async def teacher_review_moderation_callback(call: CallbackQuery) -> None:
+            if review_moderation is not None:
+                await review_moderation.handle_callback(call)
+
+        @self.sup_bot.message_handler(commands=["reviews", "cancel"])
+        async def teacher_review_command(message: Message) -> None:
+            if reviews is None or message.chat.type != "private":
+                return
+            await __check_exist_user(message)
+            command = (message.text or "").split()[0].split("@")[0]
+            await reviews.open_menu(message, cancel=command == "/cancel")
+
+        @self.sup_bot.message_handler(
+            content_types=telebot_util.content_type_media,
+            func=lambda message: message.chat.type == "private",
+        )
+        async def route_teacher_review_input(message: Message):
+            if reviews is not None and await reviews.handle_message(message):
+                return
+            return ContinueHandling()
+
+        @self.sup_bot.callback_query_handler(func=lambda call: (call.data or "").startswith("tr:"))
+        async def teacher_review_callback(call: CallbackQuery) -> None:
+            if reviews is not None:
+                await reviews.handle_callback(call)
 
         @logger.catch
         @self.sup_bot.message_handler(commands=["ban_lst"])
@@ -1024,6 +1097,66 @@ class SubBot:
                         moderation_action="advertise_submission",
                     )
 
+    async def _teacher_review_bound_chat(self) -> int | None:
+        repository = getattr(self, "admins_database", None)
+        if repository is None:
+            return None
+        for chat_id in await repository.get_chat_admin_rows(self.bot_info.id):
+            if chat_id < 0 and await self._is_active_legacy_chat(chat_id):
+                return chat_id
+        return None
+
+    async def _teacher_review_moderator_allowed(self, chat_id: int, user_id: int) -> bool:
+        if chat_id >= 0 or user_id <= 0 or chat_id != await self._teacher_review_bound_chat():
+            return False
+        member = await self.sup_bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+        if member.status in {"administrator", "creator"}:
+            return True
+        in_chat = member.status == "member" or (member.status == "restricted" and getattr(member, "is_member", False))
+        return in_chat and (user_id == settings.general_admin or user_id in settings.moderators)
+
+    async def _refresh_teacher_review_notification(self) -> None:
+        notifications = getattr(self, "teacher_review_notifications", None)
+        if notifications is None:
+            return
+        chat_id = await self._teacher_review_bound_chat()
+        if chat_id is not None:
+            await notifications.refresh_latest(bot=self.sup_bot,
+                channel_id=await self.teacher_review_ui._channel(), chat_id=chat_id)
+
+    async def teacher_reviews_tick(self) -> None:
+        if getattr(self, "_teacher_reviews_stopped", False):
+            return
+        moderator = getattr(self, "teacher_review_moderator_ui", None)
+        if moderator is None:
+            return
+        channel_id = await self.teacher_review_ui._channel()
+        try:
+            await moderator.actions.recover_bans(channel_id=channel_id)
+        except Exception as exc:
+            logger.warning("Teacher-review ban recovery failed ({})", type(exc).__name__)
+        chat_id = await self._teacher_review_bound_chat()
+        if chat_id is not None:
+            await self.teacher_review_notifications.tick(bot=self.sup_bot, channel_id=channel_id, chat_id=chat_id)
+
+    async def _teacher_review_write_allowed(self, user_id: int) -> bool:
+        if await Utils().check_banned_user(user_id, self.channel_id):
+            await self.sup_bot.send_message(user_id, self.ban_usr_msg)
+            return False
+        membership = await self.sup_bot.get_chat_member(chat_id=self.channel_id, user_id=user_id)
+        if membership.status in {"left", "kicked"} or (
+            membership.status == "restricted" and not getattr(membership, "is_member", False)
+        ):
+            markup = InlineKeyboardMarkup()
+            if self.channel_username.startswith("@"):
+                markup.add(InlineKeyboardButton("Подписаться на канал", url=f"https://t.me/{self.channel_username[1:]}"))
+            await self.sup_bot.send_message(
+                user_id, f"Чтобы оставить отзыв, подпишитесь на канал: {self.channel_username}",
+                reply_markup=markup,
+            )
+            return False
+        return True
+
     async def _send_review_message_to_legacy_chat(self, message: Message):
         try:
             return await (
@@ -1402,6 +1535,7 @@ class SubBot:
         return True
 
     async def stop_bot(self) -> None:
+        self._teacher_reviews_stopped = True
         media_group_tasks = list(self._media_group_flush_tasks.values())
         self._media_group_flush_tasks.clear()
         self._media_group_messages.clear()
@@ -1661,6 +1795,7 @@ class SubBot:
         return True
 
     async def run_bot(self) -> None:
+        self._teacher_reviews_stopped = False
         self.bot_info = await self.sup_bot.get_me()
         try:
             logger.info(f"[OK] bot @{self.bot_info.username} working")

@@ -407,6 +407,20 @@ class CrudBannedUser:
     GLOBAL_CHANNEL_ID = 0
 
     @staticmethod
+    async def add_local_ban(id_user: int, id_channel: int, bot_id: int) -> bool:
+        """Retry-safe local ban; never upgrades a chat action to a global ban."""
+        if id_user <= 0 or id_channel >= 0 or bot_id <= 0:
+            raise ValueError("A local ban requires a user, a Telegram channel and a bot ID.")
+        async with db_helper.engine.connect() as conn:
+            dialect_insert = {"postgresql": pg_insert, "sqlite": sqlite_insert}[conn.dialect.name]
+            statement = dialect_insert(BannedUser).values(id_user=id_user, id_channel=id_channel, bot_id=bot_id)
+            created = await conn.scalar(statement.on_conflict_do_nothing(
+                index_elements=[BannedUser.id_user, BannedUser.id_channel, BannedUser.bot_id],
+            ).returning(BannedUser.id))
+            await conn.commit()
+            return created is not None
+
+    @staticmethod
     async def is_user_banned(id_user: int, id_channel: int) -> bool:
         async with db_helper.engine.connect() as conn:
             return await conn.scalar(

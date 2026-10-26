@@ -1,0 +1,20 @@
+# Separate local project. No production services, volumes, networks or .env.
+services:
+  db:
+    image: postgres:17
+    restart: "no"
+    environment:
+      POSTGRES_DB: teacher_reviews_local
+      POSTGRES_USER: teacher_reviews_test
+      POSTGRES_PASSWORD: ${TEST_POSTGRES_PASSWORD:?Use the dedicated test env file}
+    ports:
+      - "127.0.0.1:55439:5432"
+    volumes:
+      - teacher_reviews_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U teacher_reviews_test -d teacher_reviews_local"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+volumes:
+  teacher_reviews_data:
