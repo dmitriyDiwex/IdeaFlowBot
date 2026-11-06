@@ -52,9 +52,10 @@ class ModeratorClient:
         await self.click(data=button.callback_data)
 
 
-@pytest.fixture
-async def moderator(private_reviews, tmp_path, monkeypatch):
+@pytest.fixture(params=["administrator", "member"])
+async def moderator(private_reviews, tmp_path, monkeypatch, request):
     client = ModeratorClient(private_reviews)
+    client.roles[900] = request.param
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'local-bans.db'}")
     async with engine.begin() as connection:
         await connection.run_sync(BannedUser.__table__.create)
@@ -182,7 +183,9 @@ async def test_long_cards_keep_full_name_author_and_entire_text(moderator):
     assert "Telegram ID: 123" in combined and combined.endswith(body)
 
 
-async def test_untrusted_member_unbound_chat_private_and_wrong_bot_command_are_denied(moderator):
+@pytest.mark.parametrize("status", ["left", "kicked"])
+async def test_nonmember_unbound_chat_private_and_wrong_bot_command_are_denied(moderator, status):
+    moderator.roles[902] = status
     await submit(moderator.db, body="Текст только для модератора")
     for user, chat in [(902, -10055), (900, -10066), (123, 123)]:
         before = len(moderator.client.screens)
@@ -197,16 +200,17 @@ async def test_untrusted_member_unbound_chat_private_and_wrong_bot_command_are_d
     assert "Нет доступа" in moderator.subbot.sup_bot.answer_callback_query.await_args.kwargs["text"]
 
 
-async def test_authorization_rechecks_membership_and_binding_on_every_action(moderator):
+@pytest.mark.parametrize("status", ["left", "kicked"])
+async def test_authorization_rechecks_membership_and_binding_on_every_action(moderator, status):
     row = await submit(moderator.db)
     await moderator.command()
     await moderator.click("queue:0")
-    moderator.roles[900] = "member"
+    moderator.roles[900] = status
     await moderator.first(":approve")
     assert (
         await moderator.db.service.my_request(channel_id=1, author_id=123, request_id=row.id)
     ).status == "pending"
-    moderator.roles[900] = "administrator"
+    moderator.roles[900] = "member"
     moderator.binding = -10066
     await moderator.click(f"r:{row.id}:approve", chat=-10055)
     assert (
@@ -395,13 +399,38 @@ async def test_failed_counter_refresh_does_not_undo_moderation(moderator, monkey
     ).status == "approved"
 
 
-async def test_configured_moderator_must_still_be_a_member(moderator, monkeypatch):
+@pytest.mark.parametrize(
+    ("status", "is_member", "allowed"),
+    [
+        ("member", True, True),
+        ("administrator", True, True),
+        ("creator", True, True),
+        ("restricted", True, True),
+        ("restricted", False, False),
+        ("left", False, False),
+        ("kicked", False, False),
+    ],
+)
+async def test_access_depends_on_current_chat_membership(moderator, status, is_member, allowed):
+    original_member = moderator.subbot.sup_bot.get_chat_member
+
+    async def member(chat_id, user_id):
+        if user_id == 901:
+            return SimpleNamespace(status=status, is_member=is_member)
+        return await original_member(chat_id=chat_id, user_id=user_id)
+
+    moderator.subbot.sup_bot.get_chat_member = AsyncMock(side_effect=member)
+    assert await moderator.subbot._teacher_review_moderator_allowed(moderator.binding, 901) is allowed
+
+
+@pytest.mark.parametrize("user", [901, 9999])
+async def test_configured_moderator_or_general_admin_must_still_be_a_member(moderator, monkeypatch, user):
     monkeypatch.setattr("src.worker.settings.moderators", {901})
-    await moderator.command(user=901)
+    await moderator.command(user=user)
     assert "Ожидают проверки" in moderator.screen["text"]
     before = len(moderator.client.screens)
-    moderator.roles[901] = "left"
-    await moderator.click("queue:0", user=901)
+    moderator.roles[user] = "left"
+    await moderator.click("queue:0", user=user)
     assert len(moderator.client.screens) == before
 
 

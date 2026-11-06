@@ -1110,10 +1110,9 @@ class SubBot:
         if chat_id >= 0 or user_id <= 0 or chat_id != await self._teacher_review_bound_chat():
             return False
         member = await self.sup_bot.get_chat_member(chat_id=chat_id, user_id=user_id)
-        if member.status in {"administrator", "creator"}:
-            return True
-        in_chat = member.status == "member" or (member.status == "restricted" and getattr(member, "is_member", False))
-        return in_chat and (user_id == settings.general_admin or user_id in settings.moderators)
+        return member.status in {"administrator", "creator", "member"} or (
+            member.status == "restricted" and getattr(member, "is_member", False)
+        )
 
     async def _refresh_teacher_review_notification(self) -> None:
         notifications = getattr(self, "teacher_review_notifications", None)
