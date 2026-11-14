@@ -201,6 +201,33 @@ async def test_photo_caption_cannot_trigger_a_global_ban(ban_database):
     assert bot.user_states[42]["action"] == "await_ban_user"
 
 
+async def test_local_unban_command_passes_numeric_id_to_database():
+    subbot = SubBot.__new__(SubBot)
+    subbot.channel_id = -1001
+    subbot.ban_database = AsyncMock()
+    subbot.ban_database.get_banned_users.return_value = [(123, -1001, 1)]
+    subbot.sup_bot = AsyncTeleBot("1:test")
+    subbot.sup_bot.send_message = AsyncMock()
+    await subbot._SubBot__setup_handlers()
+
+    payload = {
+        "message_id": 1, "date": 0, "chat": {"id": -10055, "type": "supergroup"},
+        "from": {"id": 42, "is_bot": False, "first_name": "Moderator"},
+    }
+    for text in ("/unban", "/unban @username", "/unban 9223372036854775808"):
+        message = Message.de_json({**payload, "text": text})
+        await subbot.sup_bot.process_new_messages([message])
+        subbot.sup_bot.send_message.assert_awaited_with(-10055, "Укажите числовой Telegram ID: /unban 123456789")
+    subbot.ban_database.get_banned_users.assert_not_awaited()
+    subbot.ban_database.delete_banned_user.assert_not_awaited()
+
+    message = Message.de_json({**payload, "text": "/unban@suggest_bot 123"})
+    await subbot.sup_bot.process_new_messages([message])
+    subbot.ban_database.get_banned_users.assert_awaited_once_with(id_user=123, id_channel=-1001)
+    subbot.ban_database.delete_banned_user.assert_awaited_once_with({"id_user": 123, "id_channel": -1001})
+    subbot.sup_bot.send_message.assert_awaited_with(-10055, "пользователь разбанен")
+
+
 @pytest.mark.parametrize("channel", [-1001, -1002])
 async def test_global_ban_blocks_actual_suggestion_handlers_in_each_bot(ban_database, channel):
     await ban_database.add_global_ban(123)

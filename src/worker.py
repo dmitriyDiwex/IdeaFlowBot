@@ -349,9 +349,16 @@ class SubBot:
         @self.sup_bot.message_handler(commands=["unban"])
         @filter_chats
         async def unban_user(message: Message) -> None:
-            user_id = message.text.split()[1]
-            logger.info("unban user: %s", user_id)
-            all_ban_user = await self.ban_database.get_banned_users(id_user=int(user_id), id_channel=self.channel_id)
+            try:
+                user_id = int(message.text.split(maxsplit=2)[1])
+            except (IndexError, ValueError):
+                user_id = 0
+            if not 0 < user_id < 2**63:
+                await self.sup_bot.send_message(message.chat.id, "Укажите числовой Telegram ID: /unban 123456789")
+                return
+
+            logger.info("unban user: {}", user_id)
+            all_ban_user = await self.ban_database.get_banned_users(id_user=user_id, id_channel=self.channel_id)
             if all_ban_user:
                 await self.ban_database.delete_banned_user({"id_user": user_id, "id_channel": self.channel_id})
                 await self.sup_bot.send_message(message.chat.id, "пользователь разбанен")
