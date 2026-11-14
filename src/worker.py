@@ -139,7 +139,6 @@ class SubBot:
             logger.debug("Failed to answer callback {}: {}", call.id, ex)
 
     @classmethod
-    @logger.catch
     async def create(cls,
                      api_token_bot: str,
                      channel_username: str,
@@ -172,7 +171,6 @@ class SubBot:
         logger.info("create")
         return self
 
-    @logger.catch
     async def __setup_bot_info(self):
         await self.sup_bot.set_my_commands(
             commands=self.commands,
@@ -210,7 +208,6 @@ class SubBot:
         advertising_data = await self.advertising_database.get_advertising(channel_id=self.channel_id)
         self.advertising_data = set(map(lambda el: (el[1], el[2]), advertising_data))
 
-    @logger.catch
     async def __setup_service_msg(self) -> None:
         message_info = await self.service_msg_database.get_service_message(self.bot_info.id)
         if message_info:
@@ -225,7 +222,6 @@ class SubBot:
                 "send_post_message": self.send_post_msg,
             })
 
-    @logger.catch
     async def __setup_handlers(self) -> None:
         if hasattr(self, "teacher_review_ui") and self.teacher_review_ui is None:
             self.teacher_review_ui = TeacherReviewUI(
@@ -1803,13 +1799,10 @@ class SubBot:
     async def run_bot(self) -> None:
         self._teacher_reviews_stopped = False
         self.bot_info = await self.sup_bot.get_me()
-        try:
-            logger.info(f"[OK] bot @{self.bot_info.username} working")
-            self.polling_task = asyncio.create_task(
-                self.sup_bot.infinity_polling(
-                    timeout=10,
-                    request_timeout=settings.telegram_request_timeout_seconds,
-                )
+        self.polling_task = asyncio.create_task(
+            self.sup_bot.infinity_polling(
+                timeout=10,
+                request_timeout=settings.telegram_request_timeout_seconds,
             )
-        except Exception as ex:
-            logger.error(f"bot: @{self.bot_info.username}, mistake: {ex}")
+        )
+        logger.info("[OK] bot @{} working", self.bot_info.username)

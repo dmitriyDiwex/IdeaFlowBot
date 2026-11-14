@@ -37,6 +37,7 @@ from src.editorial.services.user_bans import UserBanService
 from src.editorial.services.suggestion_ad_service import suggestion_ad_html, suggestion_confirmation_html
 from src.confession_publisher import ConfessionPublisherRuntime
 from src.telegram_runtime import calculate_telegram_request_limit
+from src.subbot_control import start_control_server
 from src.panel_markups import (
     build_ad_link_exclusions_panel,
     build_suggestion_ads_panel,
@@ -140,6 +141,8 @@ class MasterBot:
         asyncio_helper.REQUEST_TIMEOUT = settings.telegram_request_timeout_seconds
         self.main_bot = AsyncTeleBot(self.api_token_bot)
         self.bots_work: list[SubBot] = []
+        self.failed_subbot_starts: dict[str, str] = {}
+        self.subbot_start_lock = asyncio.Lock()
 
         self.chats = settings.moderators
         self.chats.add(settings.general_admin)
@@ -872,18 +875,12 @@ class MasterBot:
             channel_id = int(channel_tg_id)
             channel_username = str(channel_id)
 
-        bot = await SubBot.create(
-            main_bot_username=self.bot_info.username,
-            api_token_bot=api_token,
-            channel_username=channel_username,
-            hello_msg=settings.hello_msg,
-            ban_usr_msg=settings.ban_msg,
-            send_post_msg=settings.send_post_msg,
-            callback_adv_action=self.callback_adv_send_message_v2,
-            callback_new_submission=self.callback_new_submission_notification,
-        )
-        if bot.bot_info is None:
-            return "\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043f\u043e\u043b\u0443\u0447\u0438\u0442\u044c \u0438\u043d\u0444\u043e \u043e \u0441\u0430\u0431\u0431\u043e\u0442\u0435. \u041f\u0440\u043e\u0432\u0435\u0440\u044c\u0442\u0435 token.", None
+        try:
+            bot = await self._create_subbot(api_token, channel_username)
+        except Exception as exc:
+            reason = self._subbot_error_reason(exc)
+            logger.warning("Failed to prepare subbot for channel {}: {}", channel_id, reason)
+            return f"Не удалось подготовить саббота ({reason}).", None
 
         channel_id = int(getattr(bot, "channel_id", channel_id))
         bot_username = bot.bot_info.username.replace("@", "")
@@ -917,10 +914,12 @@ class MasterBot:
             if existing_username != bot_username:
                 continue
             editorial_channel = await self.editorial_actions.ensure_channel_for_tg_channel_id(channel_id)
-            if not self._is_subbot_running(bot_username, channel_id):
-                self._configure_request_limit(len(self.bots_work) + 1)
-                await bot.run_bot()
-                self.bots_work.append(bot)
+            async with self.subbot_start_lock:
+                if not self._is_subbot_running(bot_username, channel_id):
+                    self._configure_request_limit(len(self.bots_work) + 1)
+                    await bot.run_bot()
+                    self.bots_work.append(bot)
+                self.failed_subbot_starts.pop(self._normalize_username(bot_username), None)
             try:
                 await self.editorial_actions.sync_channel_profiles(channel_id=editorial_channel.id)
             except Exception as exc:
@@ -961,13 +960,114 @@ class MasterBot:
             )
         return f"Саббот {bot.bot_info.username} подключен к {channel_username}.", editorial_channel.id
 
+    async def _create_subbot(self, api_token: str, channel_ref: str) -> SubBot:
+        return await SubBot.create(
+            main_bot_username=self.bot_info.username,
+            api_token_bot=api_token,
+            channel_username=channel_ref,
+            hello_msg=settings.hello_msg,
+            ban_usr_msg=settings.ban_msg,
+            send_post_msg=settings.send_post_msg,
+            callback_adv_action=self.callback_adv_send_message_v2,
+            callback_new_submission=self.callback_new_submission_notification,
+        )
+
+    @staticmethod
+    def _subbot_error_reason(exc: Exception) -> str:
+        # Exception URLs, local variables and SQL parameters may contain credentials.
+        if isinstance(exc, HTTPError) and exc.args and isinstance(exc.args[0], dict):
+            code = exc.args[0].get("error_code")
+        else:
+            code = getattr(exc, "error_code", None) or getattr(exc, "status", None)
+        if isinstance(code, int):
+            return f"HTTP {code}"
+        if isinstance(exc, TimeoutError):
+            return "таймаут запроса"
+        return type(exc).__name__
+
+    async def _start_saved_subbot(self, session: aiohttp.ClientSession, row: tuple, *, retry: bool = False) -> str:
+        api_token, username, channel_id, _ = row
+        name = self._normalize_username(username)
+        async with self.subbot_start_lock:
+            if self._is_subbot_running(username, channel_id):
+                self.failed_subbot_starts.pop(name, None)
+                return f"@{name}: уже запущен"
+            if retry and name not in self.failed_subbot_starts:
+                return f"@{name}: нет ошибки запуска"
+            stage = "getChat"
+            try:
+                channel_username = await self._fetch_channel_username(session, api_token, channel_id)
+                stage = "настройка саббота"
+                channel_ref = f"@{channel_username}" if channel_username else str(channel_id)
+                bot = await self._create_subbot(api_token, channel_ref)
+                stage = "запуск polling"
+                await bot.run_bot()
+                self.bots_work.append(bot)
+            except Exception as exc:
+                reason = f"{stage}, {self._subbot_error_reason(exc)}"
+                self.failed_subbot_starts[name] = reason
+                logger.error(
+                    "Failed to start saved subbot @{} for channel {}: {}. Continuing startup.",
+                    name, channel_id, reason,
+                )
+                return f"@{name}: не запущен ({reason})"
+            self.failed_subbot_starts.pop(name, None)
+            return f"@{name}: запущен"
+
+    async def _handle_subbot_control(self, command: list[str]) -> str:
+        if command == ["status"]:
+            if not self.failed_subbot_starts:
+                return "Нет сабботов с ошибкой запуска."
+            return "\n".join(f"@{name}: {reason}" for name, reason in self.failed_subbot_starts.items())
+        if len(command) < 2 or command[0] != "retry":
+            return "Используйте status, retry <username> или retry --all."
+
+        requested = self.failed_subbot_starts if command[1:] == ["--all"] else (
+            self._normalize_username(name) for name in command[1:]
+        )
+        names = list(dict.fromkeys(requested))
+        if not names:
+            return "Нет сабботов для повторного запуска."
+        rows = {
+            self._normalize_username(row[1]): row
+            for row in self._filter_enabled_subbots(await self.bots_database.get_bots_info())
+        }
+        results = []
+        timeout = aiohttp.ClientTimeout(total=settings.telegram_request_timeout_seconds)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for name in names:
+                row = rows.get(name)
+                if row is None:
+                    results.append(f"@{name}: активная привязка не найдена")
+                else:
+                    results.append(await self._start_saved_subbot(session, row, retry=True))
+        return "\n".join(results)
+
+    async def _report_subbot_startup(self, total: int) -> None:
+        failed = self.failed_subbot_starts
+        summary = f"Запуск сабботов завершён. Запущено {total - len(failed)} из {total}."
+        logger.info(summary)
+        if failed and settings.general_admin:
+            details = "\n".join(f"@{name}: {reason}" for name, reason in failed.items())
+            try:
+                await self._send_panel_text(
+                    settings.general_admin, f"{summary}\n\nНе запустились:\n{details}",
+                )
+            except Exception as exc:
+                logger.warning("Failed to send subbot startup report: {}", self._subbot_error_reason(exc))
+
     async def _remove_subbot_from_values(self, username_bot: str, channel_id: int) -> str:
+        async with self.subbot_start_lock:
+            return await self._detach_subbot(username_bot, channel_id)
+
+    async def _detach_subbot(self, username_bot: str, channel_id: int) -> str:
         await self.bots_database.delete_bots_info(
             {
                 "bot_username": username_bot.replace("@", ""),
                 "channel_id": channel_id,
             }
         )
+        self.failed_subbot_starts.pop(self._normalize_username(username_bot), None)
         index_bot = -1
         for idx in range(len(self.bots_work)):
             username = (await self.bots_work[idx].getter_name()).replace("@", "")
@@ -5013,6 +5113,7 @@ class MasterBot:
         )
         await self._reset_telegram_session()
         self.bot_info = await self.main_bot.get_me()
+        control_server = None
 
         try:
             logger.info("main bot @{} working", self.bot_info.username)
@@ -5035,35 +5136,24 @@ class MasterBot:
                     await self._start_confession_publisher_runtime(confession_publisher)
                 except Exception:
                     logger.exception("Failed to start confession publisher bot. Continuing startup.")
-            async with aiohttp.ClientSession() as session:
-                for api_token, bot_username, channel_id, _id_row in bots_lst:
-                    try:
-                        channel_username = await self._fetch_channel_username(session, api_token, channel_id)
-                        channel_ref = f"@{channel_username}" if channel_username else str(channel_id)
-                        bot = await SubBot.create(
-                            main_bot_username=self.bot_info.username,
-                            api_token_bot=api_token,
-                            channel_username=channel_ref,
-                            hello_msg=settings.hello_msg,
-                            ban_usr_msg=settings.ban_msg,
-                            send_post_msg=settings.send_post_msg,
-                            callback_adv_action=self.callback_adv_send_message_v2,
-                            callback_new_submission=self.callback_new_submission_notification,
-                        )
-                        await bot.run_bot()
-                        self.bots_work.append(bot)
-                    except Exception:
-                        logger.exception(
-                            "Failed to start saved subbot @{} for channel {}. Continuing startup.",
-                            bot_username,
-                            channel_id,
-                        )
+            timeout = aiohttp.ClientTimeout(total=settings.telegram_request_timeout_seconds)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                for row in bots_lst:
+                    await self._start_saved_subbot(session, row)
             self.delayed_task = asyncio.create_task(self.__delayed_posts_checker())
             if self.subscriber_snapshot_task is None or self.subscriber_snapshot_task.done():
                 self.subscriber_snapshot_task = asyncio.create_task(self.__subscriber_snapshot_scheduler())
             self._start_teacher_reviews_scheduler()
+            try:
+                control_server = await start_control_server(self._handle_subbot_control)
+            except (OSError, RuntimeError) as exc:
+                logger.warning("Subbot control unavailable: {}", self._subbot_error_reason(exc))
+            await self._report_subbot_startup(len(bots_lst))
             await self.main_polling_task
         except Exception as ex:
             logger.error("bot: @{}, mistake: {}", self.bot_info.username if self.bot_info else "unknown", ex)
         finally:
+            if control_server is not None:
+                control_server.close()
+                await control_server.wait_closed()
             await self._stop_teacher_reviews_scheduler()
