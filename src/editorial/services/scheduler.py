@@ -35,6 +35,7 @@ class DueSlot:
     slot_id: int
     slot_date: date
     scheduled_for: datetime
+    retry_after: datetime | None = None
 
 
 class SchedulerService:
@@ -84,7 +85,10 @@ class SchedulerService:
                 result.slots_checked += 1
                 if await self._slot_already_used(session, channel.id, due_slot.slot_id, due_slot.slot_date):
                     continue
-                if not await self._channel_can_publish(session, channel, due_slot.scheduled_for):
+                if not await self._channel_can_publish(
+                    session, channel, due_slot.scheduled_for,
+                    defer_ad_blackout=due_slot.retry_after is not None,
+                ):
                     continue
 
                 candidate: ContentItem | None = None
@@ -108,6 +112,7 @@ class SchedulerService:
                                 slot_id=due_slot.slot_id,
                                 slot_date=due_slot.slot_date,
                                 scheduled_for=due_slot.scheduled_for,
+                                retry_after=due_slot.retry_after,
                                 publish_status=PublicationStatus.SCHEDULED,
                                 created_at=now,
                             )
@@ -318,22 +323,43 @@ class SchedulerService:
                 ).scalars().all()
             )
 
+        if not slots:
+            return []
+
+        blackouts = await self._load_slot_blackouts(session, channel, now)
         due_slots: list[DueSlot] = []
-        candidate_dates = [
-            local_now.date() - timedelta(days=1),
-            local_now.date(),
-            local_now.date() + timedelta(days=1),
-        ]
+        first_date = min(
+            [local_now.date() - timedelta(days=1)]
+            + [start.astimezone(local_now.tzinfo).date() for start, _ in blackouts]
+        )
+        candidate_dates = []
+        cursor_date = first_date
+        while cursor_date <= local_now.date() + timedelta(days=1):
+            candidate_dates.append(cursor_date)
+            cursor_date += timedelta(days=1)
         for slot_date in candidate_dates:
             for slot in slots:
                 if slot.weekday != slot_date.weekday():
                     continue
                 slot_local = datetime.combine(slot_date, slot.slot_time, tzinfo=ZoneInfo(channel.timezone))
+                slot_utc = slot_local.astimezone(timezone.utc)
+                blackout_end = next(
+                    (end for start, end in blackouts if start <= slot_utc < end),
+                    None,
+                )
                 jitter_minutes = max(channel.slot_jitter_minutes, 0)
                 window_start = slot_local - timedelta(minutes=jitter_minutes)
                 planning_deadline = slot_local + timedelta(
                     minutes=max(jitter_minutes, settings.scheduler_window_minutes)
                 )
+                if blackout_end is not None:
+                    # A blocked slot remains available throughout the ad window
+                    # and for a normal scheduler polling window after it ends.
+                    planning_deadline = max(
+                        planning_deadline,
+                        blackout_end.astimezone(local_now.tzinfo)
+                        + timedelta(minutes=settings.scheduler_window_minutes),
+                    )
                 if local_now < window_start:
                     continue
                 if local_now > planning_deadline:
@@ -344,12 +370,18 @@ class SchedulerService:
                 if used_slot_keys is None and await self._slot_already_used(session, channel.id, slot.id, slot_date):
                     continue
 
-                scheduled_for = await self._choose_scheduled_time(
-                    session=session,
-                    channel=channel,
-                    slot_local=slot_local,
-                    now=now,
-                )
+                if blackout_end is not None:
+                    # Keep the original slot time for order, spacing and daily
+                    # quotas. The publisher releases all reserved posts once
+                    # retry_after is reached, rechecking active ad windows.
+                    scheduled_for = slot_utc
+                else:
+                    scheduled_for = await self._choose_scheduled_time(
+                        session=session,
+                        channel=channel,
+                        slot_local=slot_local,
+                        now=now,
+                    )
                 if scheduled_for is None:
                     continue
                 due_slots.append(
@@ -357,9 +389,54 @@ class SchedulerService:
                         slot_id=slot.id,
                         slot_date=slot_date,
                         scheduled_for=scheduled_for,
+                        retry_after=blackout_end,
                     )
                 )
         return due_slots
+
+    async def _load_slot_blackouts(
+        self,
+        session: AsyncSession,
+        channel: Channel,
+        now: datetime,
+    ) -> list[tuple[datetime, datetime]]:
+        tz = ZoneInfo(channel.timezone)
+        local_now = now.astimezone(tz)
+        lower_bound = datetime.combine(
+            local_now.date() - timedelta(days=1), time.min, tzinfo=tz,
+        ).astimezone(timezone.utc)
+        upper_bound = datetime.combine(
+            local_now.date() + timedelta(days=2), time.min, tzinfo=tz,
+        ).astimezone(timezone.utc)
+        while True:
+            rows = (await session.execute(
+                select(ChannelAdBlackout.starts_at, ChannelAdBlackout.ends_at)
+                .where(
+                    ChannelAdBlackout.channel_id == channel.id,
+                    ChannelAdBlackout.ends_at >= lower_bound,
+                    ChannelAdBlackout.starts_at < upper_bound,
+                )
+                .order_by(ChannelAdBlackout.starts_at.asc())
+            )).all()
+            # SQLite returns naive UTC datetimes; PostgreSQL returns aware ones.
+            windows = [
+                (start.replace(tzinfo=timezone.utc) if start.tzinfo is None else start,
+                 end.replace(tzinfo=timezone.utc) if end.tzinfo is None else end)
+                for start, end in rows
+            ]
+            if not windows or windows[0][0] >= lower_bound:
+                break
+            # Include the earlier part of overlapping windows spanning days.
+            lower_bound = windows[0][0]
+
+        merged: list[tuple[datetime, datetime]] = []
+        for start, end in windows:
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        cutoff = now - timedelta(minutes=settings.scheduler_window_minutes)
+        return [(start, end) for start, end in merged if end >= cutoff]
 
     async def _choose_scheduled_time(
         self,
@@ -424,8 +501,10 @@ class SchedulerService:
         session: AsyncSession,
         channel: Channel,
         slot_dt: datetime,
+        *,
+        defer_ad_blackout: bool = False,
     ) -> bool:
-        if await self._is_channel_in_ad_blackout(session, channel.id, slot_dt):
+        if not defer_ad_blackout and await self._is_channel_in_ad_blackout(session, channel.id, slot_dt):
             return False
 
         day_start_utc, day_end_utc = self._channel_day_bounds(channel.timezone, slot_dt)
